@@ -61,7 +61,9 @@ def codec_args(fmt: str, bitrate: int) -> list[str]:
     if fmt == "flac":
         return ["-c:a", "flac", "-compression_level", "8"]
     if fmt == "m4a":
-        return ["-c:a", "aac", "-b:a", f"{min(bitrate, 320)}k", "-movflags", "+faststart"]
+        # twoloop was the default until FFmpeg 9.1, whose new default ("nmr") can stall
+        # for good where silence turns to sound (seen at 192k between two songs).
+        return ["-c:a", "aac", "-aac_coder", "twoloop", "-b:a", f"{min(bitrate, 320)}k", "-movflags", "+faststart"]
     if fmt == "opus":
         return ["-c:a", "libopus", "-b:a", f"{min(bitrate, 256)}k"]
     return ["-c:a", "libmp3lame", "-b:a", f"{bitrate}k", "-id3v2_version", "3"]

@@ -62,14 +62,12 @@ function downloadFile(url, dest) {
 /** Unpack .zip, .tar.gz or .tar.xz into `dir`. */
 function extract(archive, dir) {
   fs.mkdirSync(dir, { recursive: true });
-  if (archive.endsWith('.zip')) {
-    if (isWindows) {
-      execFileSync('powershell', ['-NoProfile', '-Command', `Expand-Archive -Path '${archive}' -DestinationPath '${dir}' -Force`], { stdio: 'inherit' });
-    } else {
-      execFileSync('unzip', ['-oq', archive, '-d', dir], { stdio: 'inherit' });
-    }
+  if (archive.endsWith('.zip') && !isWindows) {
+    execFileSync('unzip', ['-oq', archive, '-d', dir], { stdio: 'inherit' });
   } else {
-    // Windows 10+ ships bsdtar, which reads .tar.gz and .tar.xz too.
+    // Windows 10+ ships bsdtar, which reads .zip, .tar.gz and .tar.xz. Not Expand-Archive:
+    // started from a PowerShell 7 step, Windows PowerShell loads PowerShell 7's Archive
+    // module and fails ("Cannot find an overload for ExtractToDirectory").
     execFileSync(TAR, ['-xf', archive, '-C', dir], { stdio: 'inherit' });
   }
 }
