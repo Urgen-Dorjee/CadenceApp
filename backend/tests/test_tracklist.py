@@ -186,3 +186,74 @@ def test_very_long_segments_are_flagged_in_a_collection():
     ]
     flag_short_tracks(tracks)
     assert [t["confidence"] for t in tracks] == [0.9, 0.5]
+
+
+# A Saregama jukebox writes three hours of songs without hours: each hour starts over at 00:xx.
+_WRAPPED = """Listen to your choice of song here:
+Tujhe Dekha To 00:06
+Pehla Nasha 05:05
+Ek Ladki Ko Dekha 09:54
+Jaadu Teri Nazar 14:34
+Ho Gaya Hai Tujhko To Pyar Sajna 19:15
+Pehla Pehla Pyar 24:01
+Kaho Naa Pyar Hai(Happy) 29:22
+Tu Mile Dil Khile - Kumar Sanu 36:24
+Ruk Ja O Dil Deewane 42:36
+Mere Khwabon Mein 47:47
+Na Tum Jano Na Hum 52:03
+Gali Mein Chand(Happy) 58:27
+Saat Samundar Paar( Happy ) 03:36
+Jab Se Tumko Dekha 10:13
+Gawah Hai Chand Tare 15:26
+Kuchh Na Kaho(Happy) 21:42
+Ab Tere Dil Mein To 27:48
+Mehndi Laga Ke Rakhna 36:09
+Zara Sa Jhoom Loon Main 40:56
+Mere Mehboob Mere Sanam 46:50
+Ek Pal Ka Jeena 53:49
+Mera Chand Mujhe Aaya Hai Nazar 00:27
+Jooma Chumma De De 06:18
+Chand Sitare 14:39
+Aa Ab Laut Chalen 21:17
+Aawaz Do Humko(Happy) 26:57
+Aap Ka Aana Dil Dhadkana 32:55
+Meri Sanson Mein 39:01
+Maye Ni Maye 46:40
+Didi Tera Devar Deewana 51:02
+"""
+
+
+def test_tracklist_without_hours_that_restarts_every_hour():
+    entries = parse_timestamps(_WRAPPED, duration=10792)
+    assert len(entries) == 30
+    assert [format_ts(entries[i][0]) for i in (0, 11, 12, 20, 21, 29)] == [
+        "0:06", "58:27", "1:03:36", "1:53:49", "2:00:27", "2:51:02"]
+    assert entries[12][1] == "Saat Samundar Paar(Happy)"
+
+
+def test_restart_needs_believable_song_lengths():
+    # Going back is a typo, not a new hour, when that would make a song over 15 minutes.
+    assert parse_timestamps("00:00 A\n30:00 B\n10:00 C", 7200) == []
+    # A list that names hours is never re-read.
+    assert parse_timestamps("0:00:00 A\n0:50:00 B\n0:05:00 C", 7200) == []
+
+
+def test_restarting_description_beats_the_chapters_sorted_from_it():
+    # yt-dlp sorts such a description into chapters, mixing the hours together.
+    sorted_chapters = sorted(
+        [{"title": t, "start_time": float(s)} for s, t in [(6, "Tujhe Dekha To"), (27, "Mera Chand"), (216, "Saat Samundar Paar"),
+                                                         (305, "Pehla Nasha"), (3062, "Didi"), (3229, "Ek Pal"), (3507, "Gali")]],
+        key=lambda c: c["start_time"],
+    )
+    tracks = tracks_from_metadata({"duration": 10792, "description": _WRAPPED, "chapters": sorted_chapters}, "s")
+    assert tracks[0]["origin"] == "description"
+    assert tracks[-1]["title"] == "Didi Tera Devar Deewana"
+    assert tracks[-1]["end"] - tracks[-1]["start"] < 15 * 60
+
+
+def test_untitled_chapter_and_cut_off_brackets():
+    tracks = tracks_from_chapters(
+        [{"title": "<Untitled Chapter 1>", "start_time": 0}, {"title": "Kaho Naa Pyar Hai(Happy)", "start_time": 7}], 300, "s"
+    )
+    assert [t["title"] for t in tracks] == ["Intro", "Kaho Naa Pyar Hai(Happy)"]
+    assert clean_title("Kuchh Na Kaho(Happy") == "Kuchh Na Kaho(Happy)"

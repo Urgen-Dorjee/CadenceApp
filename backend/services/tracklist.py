@@ -25,6 +25,8 @@ _TRACK_NO_RE = re.compile(r"^\s*(?:#|track\s*)?\d{1,3}\s*(?:[.)\-:]\s+|[.)]\s*(?
 # A "Song :" label in front of the name, as in "1.Song : Tum Dil Ki Dhadkan Mein"
 _SONG_LABEL_RE = re.compile(r"^\s*(?:song|song\s+name|track)\s*[:\-]\s*", re.IGNORECASE)
 _EDGE_PUNCT = " \t-–—|:•·~>*[](){}\"'"
+# The name YouTube gives a stretch before the first chapter the uploader named
+_UNTITLED_CHAPTER_RE = re.compile(r"^\s*<\s*untitled chapter \d+\s*>\s*$", re.IGNORECASE)
 
 # Noise words that video titles attach to song names.
 _NOISE_BRACKET_RE = re.compile(
@@ -60,16 +62,17 @@ def clean_title(title: str) -> str:
     if " | " in t:
         t = t.split(" | ")[0]
     t = re.sub(r"\s{2,}", " ", t)
-    return t.strip(_EDGE_PUNCT) or title.strip()
+    t = t.strip(_EDGE_PUNCT)
+    for open_, close in ("()", "[]"):
+        if t.count(open_) == t.count(close) + 1 and t.rfind(open_) > t.rfind(close):
+            t += close  # the edge strip took the closing bracket of "Song (Happy)"
+    t = re.sub(r"\(\s+", "(", re.sub(r"\s+\)", ")", t))
+    return t or title.strip()
 
 
-def timestamp_lines(text: str) -> list[tuple[float, str]]:
-    """(seconds, title) for every line with one time (or a range of two). Unvalidated.
-
-    Handles "00:00 Song", "Song - 3:45", "1. Song 1:02:03", "[04:12] Song" and
-    ranges like "00:00 - 04:12 Song" (the first time is kept).
-    """
-    entries: list[tuple[float, str]] = []
+def _timestamp_lines(text: str) -> list[tuple[float, str, bool]]:
+    """(seconds, title, wrote_hours) for every line with one time (or a range of two)."""
+    entries: list[tuple[float, str, bool]] = []
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
@@ -83,28 +86,77 @@ def timestamp_lines(text: str) -> list[tuple[float, str]]:
         title = _SONG_LABEL_RE.sub("", title)
         title = re.sub(r"\s*[-–—|]\s*[-–—|]\s*", " - ", title)  # "a - - b" left by a removed range
         title = clean_title(title.strip(_EDGE_PUNCT))
-        entries.append((float(start), title))
+        entries.append((float(start), title, matches[0].group(1) is not None))
     return entries
+
+
+def timestamp_lines(text: str) -> list[tuple[float, str]]:
+    """(seconds, title) for every line with one time (or a range of two). Unvalidated.
+
+    Handles "00:00 Song", "Song - 3:45", "1. Song 1:02:03", "[04:12] Song" and
+    ranges like "00:00 - 04:12 Song" (the first time is kept).
+    """
+    return [(start, title) for start, title, _ in _timestamp_lines(text)]
+
+
+def _unwrap_hours(entries: list[tuple[float, str, bool]], duration: float | None) -> list[tuple[float, str]] | None:
+    """Times for a list written without hours that starts over every hour, or None.
+
+    Long jukeboxes often read "Song A 00:06 ... Song L 58:27 / Song M 03:36 ...", where
+    the second "03:36" means 1:03:36. Each time the list goes back, add an hour, but
+    only when no line names an hour, the video is long enough, and every song
+    (including the ones either side of each restart) stays a believable length.
+    """
+    if not duration or duration <= 3600 or any(h for _, _, h in entries):
+        return None
+    offset, last, starts = 0.0, -1.0, []
+    for start, _, _ in entries:
+        if start + offset <= last:
+            offset += 3600.0
+        if start + offset <= last:
+            return None
+        last = start + offset
+        starts.append(last)
+    if offset == 0 or starts[-1] >= duration:
+        return None
+    lengths = [b - a for a, b in zip(starts, starts[1:] + [duration])]
+    if max(lengths) > LONG_TRACK_SECONDS:
+        return None
+    return [(at, title) for at, (_, title, _) in zip(starts, entries)]
 
 
 def parse_timestamps(text: str, duration: float | None = None) -> list[tuple[float, str]]:
     """Parse a timestamped tracklist out of free text (see `timestamp_lines`).
 
     Returns [] unless the timestamps look like a real tracklist: at least two
-    entries, strictly increasing, inside the video.
+    entries, strictly increasing (or a list without hours that restarts every
+    hour, see `_unwrap_hours`), inside the video.
     """
-    entries = timestamp_lines(text)
-    if len(entries) < 2:
+    raw = _timestamp_lines(text)
+    if len(raw) < 2:
         return []
+    entries = [(start, title) for start, title, _ in raw]
     starts = [s for s, _ in entries]
     if any(b <= a for a, b in zip(starts, starts[1:])):
-        return []
+        entries = _unwrap_hours(raw, duration) or []
+        if not entries:
+            return []
+        starts = [s for s, _ in entries]
     if duration and starts[-1] >= duration:
         return []
     # A tracklist starts near the beginning; scattered timestamps in prose do not.
     if duration and starts[0] > max(60.0, duration * 0.1):
         return []
     return entries
+
+
+def hour_wrapped(text: str, duration: float | None) -> bool:
+    """True when `text` holds a tracklist written without hours that restarts every hour.
+
+    yt-dlp sorts such a list into chapters, mixing the hours together, so it beats them."""
+    raw = _timestamp_lines(text)
+    starts = [s for s, _, _ in raw]
+    return any(b <= a for a, b in zip(starts, starts[1:])) and bool(_unwrap_hours(raw, duration))
 
 
 def _tracks_from_starts(
@@ -153,7 +205,10 @@ def tracks_from_chapters(chapters: list[dict[str, Any]] | None, duration: float,
         return []
     tracks = []
     for i, ch in enumerate(chapters):
-        title = clean_title(str(ch.get("title") or "")) or f"Track {i + 1}"
+        raw = str(ch.get("title") or "")
+        if _UNTITLED_CHAPTER_RE.match(raw):
+            raw = "Intro" if i == 0 else ""
+        title = clean_title(raw) or f"Track {i + 1}"
         end = ch.get("end_time")
         if end is None:
             end = chapters[i + 1]["start_time"] if i + 1 < len(chapters) else duration
@@ -364,11 +419,12 @@ def tracks_from_metadata(info: dict[str, Any], source_id: str) -> list[dict[str,
     """Best tracklist from chapters, description or top comments. [] if none found."""
     duration = float(info.get("duration") or 0)
 
-    tracks = tracks_from_chapters(info.get("chapters"), duration, source_id)
+    description = info.get("description") or ""
+    tracks = [] if hour_wrapped(description, duration) else tracks_from_chapters(info.get("chapters"), duration, source_id)
     if tracks:
         return tracks
 
-    entries = parse_timestamps(info.get("description") or "", duration)
+    entries = parse_timestamps(description, duration)
     if entries:
         tracks = _tracks_from_starts(entries, duration, "description", source_id)
         add_listed_singers(tracks, info.get("description") or "")

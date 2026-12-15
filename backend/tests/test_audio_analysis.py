@@ -311,3 +311,23 @@ def test_a_short_video_without_any_silence_is_one_song():
     song = _structured_song("VCIVCIVC", _SONG_A, seed=6)                # 256 s with sharp breaks
     tracks = tracks_from_profile(profile_from_samples(song), "s")
     assert len(tracks) == 1 and tracks[0]["confidence"] >= 0.7
+
+
+def test_snapping_never_moves_a_cut_past_the_next_one(monkeypatch):
+    """Two stamps 10 s apart used to snap to the same gap and leave a song of 0 s."""
+    import asyncio
+
+    from services import audio_analysis
+    from services.tracklist import make_track
+
+    async def fake_snap(path, t, window, duration, min_gap=0.15, allow_crossfade=True, also=None):
+        return 211.5, True  # the one clear gap, past the second stamp
+
+    monkeypatch.setattr(audio_analysis, "snap_to_gap", fake_snap)
+    tracks = [
+        make_track(title="A", start=0, end=200, origin="chapters", source_id="s"),
+        make_track(title="B", start=200, end=210, origin="chapters", source_id="s"),
+        make_track(title="C", start=210, end=400, origin="chapters", source_id="s"),
+    ]
+    asyncio.run(audio_analysis.refine_boundaries(tracks, "x", 400, 5.0))
+    assert all(t["end"] > t["start"] for t in tracks)

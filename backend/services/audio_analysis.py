@@ -433,6 +433,7 @@ WIDE_SEARCH_S = 15.0       # second, wider search when no gap is within the norm
 WIDE_GAP_MIN_S = 0.4       # ...which only accepts a clear gap
 MAX_DRIFT_S = 30.0
 UNSURE_CONFIDENCE = 0.6    # crossfade cut with no gap found: shown as "Check"
+MIN_SNAPPED_S = 1.0        # a snapped cut stays at least this far inside the song either side
 
 
 def _loudness_db(samples: np.ndarray, rate: int) -> tuple[np.ndarray, np.ndarray]:
@@ -566,6 +567,11 @@ async def refine_boundaries(tracks: list[dict[str, Any]], path: str, duration: f
             )
             if found:
                 cut = wide
+        # Never move a cut onto or past the song's other edge: two stamps a few seconds
+        # apart would otherwise snap to the same gap and leave a song with no length.
+        lo, hi = prev["start"] + MIN_SNAPPED_S, nxt["end"] - MIN_SNAPPED_S
+        if found and not lo <= cut <= hi:
+            cut, found = stamp, False
         if found:
             drift = max(-MAX_DRIFT_S, min(MAX_DRIFT_S, cut - stamp))
         elif nxt.get("origin") != "manual":

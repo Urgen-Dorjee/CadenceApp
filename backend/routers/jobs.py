@@ -224,7 +224,15 @@ def _validate_review(job: dict, body: ReviewIn) -> list[dict]:
         source = sources.get(t.source_id)
         if not source:
             raise HTTPException(status_code=422, detail=f"Unknown source for \"{t.title}\"")
-        if t.end <= t.start:
+        if not t.include:
+            tracks.append(t.model_dump())  # not saved, so its times don't have to make sense
+            continue
+        if t.end == t.start:
+            raise HTTPException(
+                status_code=422,
+                detail=f"\"{t.title}\" has no length: move its cut, or untick it to leave it out",
+            )
+        if t.end < t.start:
             raise HTTPException(status_code=422, detail=f"\"{t.title}\" ends before it starts")
         if source["duration"] and t.end > source["duration"] + 1:
             raise HTTPException(status_code=422, detail=f"\"{t.title}\" ends after the video does")
