@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 
 from core.ffmpeg_utils import get_ffmpeg_path
-from services.audio_profile import BLOCK_S, FRAME_S, AudioProfile
+from services.audio_profile import BLOCK, BLOCK_S, FRAME_S, AudioProfile, block_features
 from services.tracklist import make_track
 
 ANALYSIS_RATE = 8000
@@ -546,6 +546,51 @@ async def snap_to_gap(
     return round(start + offset, 3), found
 
 
+# --- Crossfades: where does the music change? ------------------------------------
+#
+# Two loud songs crossfading are barely quieter in the middle (about 3 dB), so the
+# quietest point near a rough time is often just a soft moment of one song, and an
+# early tracklist leaves the song cut off. What does change at a crossfade is the music:
+# instruments, key and voice. With no real gap near the time, the cut goes where the
+# sound before differs most from the sound after, within CHANGE_REACH_S.
+
+CHANGE_REACH_S = 15.0
+CHANGE_WINDOW_S = 6.0      # sound compared over 6 s either side
+CHANGE_MIN_Z = 3.0         # a change at least this clear (robust z) moves the cut
+
+
+def strongest_change(samples: np.ndarray, center: float, reach: float) -> tuple[float, float]:
+    """(offset in seconds, strength as a robust z) of the clearest change of music within
+    `reach` of `center`. Strength 0 when the window is too short to tell."""
+    n = len(samples) // BLOCK
+    w = int(round(CHANGE_WINDOW_S / BLOCK_S))
+    if n < 2 * w + 3:
+        return center, 0.0
+    features = np.array([block_features(samples[i * BLOCK:(i + 1) * BLOCK]) for i in range(n)])
+    curve = novelty_curve(features, CHANGE_WINDOW_S)
+    times = np.arange(n) * BLOCK_S          # curve[i]: blocks before i against blocks from i
+    near = (np.abs(times - center) <= reach) & (curve != 0)
+    if not near.any():
+        return center, 0.0
+    # A mild pull towards the rough time: of two equally clear changes, the nearer one.
+    score = np.where(near, curve - 0.05 * np.abs(times - center), -np.inf)
+    i = int(np.argmax(score))
+    return float(times[i]), float(curve[i])
+
+
+async def find_change(path: str, t: float, duration: float, also: float | None = None) -> tuple[float, float]:
+    """(time, strength) of the clearest change of music within CHANGE_REACH_S of `t` (and of `also`)."""
+    lo, hi = (t, t) if also is None else (min(t, also), max(t, also))
+    start = max(0.0, lo - CHANGE_REACH_S - CHANGE_WINDOW_S)
+    length = min(duration, hi + CHANGE_REACH_S + CHANGE_WINDOW_S) - start
+    samples = await asyncio.to_thread(_decode_window, path, start, length)
+    if samples.size == 0:
+        return t, 0.0
+    reach = CHANGE_REACH_S + (hi - lo)
+    offset, z = strongest_change(samples, t - start, reach)
+    return round(start + offset, 3), z
+
+
 async def refine_boundaries(tracks: list[dict[str, Any]], path: str, duration: float, window: float) -> None:
     """Snap every shared boundary between consecutive tracks, in place.
 
@@ -567,6 +612,10 @@ async def refine_boundaries(tracks: list[dict[str, Any]], path: str, duration: f
             )
             if found:
                 cut = wide
+            else:
+                change, strength = await find_change(path, guess, duration, also=stamp)
+                if strength >= CHANGE_MIN_Z:
+                    cut = change
         # Never move a cut onto or past the song's other edge: two stamps a few seconds
         # apart would otherwise snap to the same gap and leave a song with no length.
         lo, hi = prev["start"] + MIN_SNAPPED_S, nxt["end"] - MIN_SNAPPED_S

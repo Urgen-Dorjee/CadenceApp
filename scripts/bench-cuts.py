@@ -104,8 +104,66 @@ def main() -> None:
             totals["inside"] += len(inside)
             totals["unflagged"] += unflagged
             print(f"   {how:14} found {found:2}/{len(truth)} boundaries, {len(inside):2} cuts inside songs ({unflagged} not flagged)")
+    snap = test_snapping(songs, boxes)
     print(f"\nSUMMARY  whole: {len(names) - len(chopped)}/{len(names)} | boundaries found: {totals['right']}/{totals['boundaries']}"
           f" | cuts inside songs: {totals['inside']} ({totals['unflagged']} not flagged)")
+    print(f"         snapping: {snap['right']}/{snap['boundaries']} right | {snap['audible']} audibly off"
+          f" ({snap['unflagged']} not flagged)")
+
+
+# How far a cut may be from the true boundary and still be right, per kind of join:
+# anywhere in a 2 s gap, inside a 0.3 s dip, within the 4 s crossfade.
+SNAP_RIGHT_S = {"gap 2 s": 1.2, "dip 0.3 s": 0.6, "crossfade 4 s": 2.0}
+AUDIBLE_S = 3.0     # further off than this, a song is cut off or holds a piece of its neighbour
+
+
+def write_wav(samples: np.ndarray, path: str) -> None:
+    import wave
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        w.writeframes((np.clip(samples, -1, 1) * 32767).astype(np.int16).tobytes())
+
+
+def test_snapping(songs: dict[str, np.ndarray], boxes: list[list[str]]) -> dict[str, int]:
+    """TEST 3: a tracklist's times are seldom exact. Give every boundary a time that is off the
+    way uploaders' are (the whole list early or late by a few seconds, each time a little off,
+    some far off), snap them as Cadence does, and score each cut against the true boundary."""
+    import asyncio
+    import tempfile
+
+    from services.tracklist import make_track
+
+    rng = np.random.default_rng(11)
+    totals = {"right": 0, "boundaries": 0, "audible": 0, "unflagged": 0}
+    print(f"\nTEST 3  snapping tracklist times (right: in the gap / crossfade; audibly off: over {AUDIBLE_S:.0f} s)")
+    with tempfile.TemporaryDirectory() as tmp:
+        for n, box in enumerate(boxes, 1):
+            bias = float(rng.choice([-8.0, -4.0, 0.0, 4.0]))
+            print(f" jukebox {n}: list {abs(bias):.0f} s {'early' if bias < 0 else 'late' if bias > 0 else 'on time'}")
+            for how in ("gap 2 s", "dip 0.3 s", "crossfade 4 s"):
+                audio, truth = join([songs[p] for p in box], how)
+                path = os.path.join(tmp, f"box{n}.wav")
+                write_wav(audio, path)
+                duration = len(audio) / RATE
+                stamps = [b + bias + rng.uniform(-3, 3) + (rng.choice([-1, 1]) * rng.uniform(6, 12) if rng.random() < 0.15 else 0.0)
+                          for b in truth]
+                edges = [0.0] + stamps + [duration]
+                tracks = [make_track(title=str(i), start=a, end=b, origin="description", source_id="x")
+                          for i, (a, b) in enumerate(zip(edges, edges[1:]))]
+                asyncio.run(audio_analysis.refine_boundaries(tracks, path, duration, 5.0))
+                off = [abs(t["start"] - b) for t, b in zip(tracks[1:], truth)]
+                right = sum(1 for o in off if o <= SNAP_RIGHT_S[how])
+                audible = [(o, t) for o, t in zip(off, tracks[1:]) if o > AUDIBLE_S]
+                unflagged = sum(1 for _, t in audible if t["confidence"] >= 0.7)
+                totals["right"] += right
+                totals["boundaries"] += len(truth)
+                totals["audible"] += len(audible)
+                totals["unflagged"] += unflagged
+                worst = max(off)
+                print(f"   {how:14} {right:2}/{len(truth)} right, {len(audible):2} audibly off ({unflagged} not flagged), worst {worst:4.1f} s")
+    return totals
 
 
 if __name__ == "__main__":

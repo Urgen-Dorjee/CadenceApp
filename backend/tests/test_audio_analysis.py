@@ -331,3 +331,30 @@ def test_snapping_never_moves_a_cut_past_the_next_one(monkeypatch):
     ]
     asyncio.run(audio_analysis.refine_boundaries(tracks, "x", 400, 5.0))
     assert all(t["end"] > t["start"] for t in tracks)
+
+
+def _song(freqs, seconds, rng):
+    t = np.arange(int(seconds * RATE)) / RATE
+    tone = sum(np.sin(2 * np.pi * f * t) for f in freqs) / len(freqs)
+    beat = 0.6 + 0.4 * (np.sin(2 * np.pi * 2 * t) > 0)       # a pulse, so loudness moves inside the song
+    return (0.3 * tone * beat + 0.02 * rng.standard_normal(len(t))).astype(np.float32)
+
+
+def test_crossfade_cut_goes_where_the_music_changes():
+    """An early tracklist time and no gap: the cut moves to the crossfade, not a soft moment nearby."""
+    from services.audio_analysis import strongest_change
+
+    rng = np.random.default_rng(0)
+    a, b = _song([220, 277, 330], 64, rng), _song([392, 494, 587, 784], 60, rng)
+    k = 4 * RATE                                             # 4 s crossfade, centred on 62 s
+    ramp = np.linspace(0, 1, k, dtype=np.float32)
+    audio = np.concatenate([a[:-k], a[-k:] * (1 - ramp) + b[:k] * ramp, b[k:]])
+    at, strength = strongest_change(audio, center=52.0, reach=15.0)   # the list says 52 s: 10 s early
+    assert abs(at - 62.0) <= 1.5
+    assert strength >= 3.0
+
+
+def test_music_change_needs_enough_audio():
+    from services.audio_analysis import strongest_change
+
+    assert strongest_change(np.zeros(5 * RATE, np.float32), 2.0, 15.0) == (2.0, 0.0)
