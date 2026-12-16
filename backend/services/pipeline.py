@@ -331,6 +331,7 @@ async def _find_songs(
         tracks = _split_long_tracks(tracks, profile, sid)
     await audio_analysis.refine_boundaries(tracks, audio_path, duration, prefs.snap_window_s)
     tracklist.flag_short_tracks(tracks)
+    audio_analysis.flag_suspect_cuts(tracks, profile)
     _check_cancel(job_id)
 
     key = identify.api_key(prefs.acoustid_key)

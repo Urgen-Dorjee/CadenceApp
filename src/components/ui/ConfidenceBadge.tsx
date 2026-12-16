@@ -13,12 +13,12 @@ const ORIGIN_LABEL: Record<TrackOrigin, string> = {
   cue: 'From the .cue file',
 }
 
-export default function ConfidenceBadge({ confidence, origin }: { confidence: number; origin: TrackOrigin }) {
+export default function ConfidenceBadge({ confidence, origin, reason }: { confidence: number; origin: TrackOrigin; reason?: string }) {
   const level = confidence >= 0.85 ? 'high' : confidence >= 0.7 ? 'medium' : 'low'
   const text = origin === 'manual' ? 'Edited' : level === 'low' ? 'Check' : level === 'medium' ? 'Likely' : 'Sure'
   return (
     <span
-      title={`${ORIGIN_LABEL[origin]} · ${Math.round(confidence * 100)}% confident`}
+      title={`${ORIGIN_LABEL[origin]} · ${Math.round(confidence * 100)}% confident${reason && origin !== 'manual' ? ` · ${reason}` : ''}`}
       className={clsx(
         'inline-flex items-center h-5 px-2 rounded-full text-[11px] font-semibold',
         origin === 'manual' && 'bg-raised text-muted',

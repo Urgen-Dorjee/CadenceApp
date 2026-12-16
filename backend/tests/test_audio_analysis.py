@@ -331,3 +331,86 @@ def test_snapping_never_moves_a_cut_past_the_next_one(monkeypatch):
     ]
     asyncio.run(audio_analysis.refine_boundaries(tracks, "x", 400, 5.0))
     assert all(t["end"] > t["start"] for t in tracks)
+
+
+def _song(freqs, seconds, rng):
+    t = np.arange(int(seconds * RATE)) / RATE
+    tone = sum(np.sin(2 * np.pi * f * t) for f in freqs) / len(freqs)
+    beat = 0.6 + 0.4 * (np.sin(2 * np.pi * 2 * t) > 0)       # a pulse, so loudness moves inside the song
+    return (0.3 * tone * beat + 0.02 * rng.standard_normal(len(t))).astype(np.float32)
+
+
+def test_crossfade_cut_goes_where_the_music_changes():
+    """An early tracklist time and no gap: the cut moves to the crossfade, not a soft moment nearby."""
+    from services.audio_analysis import strongest_change
+
+    rng = np.random.default_rng(0)
+    a, b = _song([220, 277, 330], 64, rng), _song([392, 494, 587, 784], 60, rng)
+    k = 4 * RATE                                             # 4 s crossfade, centred on 62 s
+    ramp = np.linspace(0, 1, k, dtype=np.float32)
+    audio = np.concatenate([a[:-k], a[-k:] * (1 - ramp) + b[:k] * ramp, b[k:]])
+    at, strength = strongest_change(audio, center=52.0, reach=15.0)   # the list says 52 s: 10 s early
+    assert abs(at - 62.0) <= 1.5
+    assert strength >= 3.0
+
+
+def test_music_change_needs_enough_audio():
+    from services.audio_analysis import strongest_change
+
+    assert strongest_change(np.zeros(5 * RATE, np.float32), 2.0, 15.0) == (2.0, 0.0)
+
+
+def _profile_from_levels(levels_db_per_second):
+    """A profile whose loudness follows one value per second (dBFS)."""
+    per = int(1 / FRAME_S)
+    rms = np.repeat(10 ** (np.array(levels_db_per_second, dtype=float) / 20), per)
+    return AudioProfile(duration=len(levels_db_per_second), rms=rms, peak=rms, features=np.zeros((1, 36)))
+
+
+def _track(start, end, confidence=0.95):
+    from services.tracklist import make_track
+    return make_track(title="x", start=start, end=end, origin="description", source_id="s", confidence=confidence)
+
+
+def test_song_cut_off_while_loud_is_marked_check():
+    from services.audio_analysis import flag_suspect_cuts
+
+    # Two songs at -20 dB with a real gap at 200 s; the list cut the first one at 150 s.
+    levels = [-20.0] * 200 + [-90.0] * 2 + [-20.0] * 198
+    tracks = [_track(0, 150), _track(150, 400)]
+    flag_suspect_cuts(tracks, _profile_from_levels(levels))
+    assert tracks[0]["confidence"] < 0.7 and tracks[0]["check_cut"] == "end"
+    assert "still loud" in tracks[0]["check"]
+
+
+def test_piece_of_the_neighbour_is_marked_check():
+    from services.audio_analysis import flag_suspect_cuts
+
+    # The cut is 8 s early: song 2 starts with 8 s of song 1, then the real gap.
+    levels = [-20.0] * 190 + [-90.0] * 2 + [-20.0] * 208 + [-90.0] * 2
+    tracks = [_track(0, 182), _track(182, 402)]
+    tracks[0]["end"] = 182
+    flag_suspect_cuts(tracks, _profile_from_levels(levels))
+    assert tracks[1]["check_cut"] == "start" and "another song" in tracks[1]["check"]
+
+
+def test_breaths_inside_a_song_are_not_gaps():
+    from services.audio_analysis import flag_suspect_cuts
+
+    # Cut in a real gap; the song dips to -55 dB every 7 s (phrasing), which is no gap.
+    song = []
+    for i in range(200):
+        song.append(-55.0 if i % 7 == 6 else -22.0)
+    levels = [-22.0] * 120 + [-90.0] * 2 + song + [-90.0] * 2
+    tracks = [_track(0, 121), _track(121, 324)]
+    flag_suspect_cuts(tracks, _profile_from_levels(levels))
+    assert all(t["confidence"] > 0.7 and "check" not in t for t in tracks)
+
+
+def test_songs_already_in_doubt_keep_their_reason():
+    from services.audio_analysis import flag_suspect_cuts
+
+    levels = [-20.0] * 400
+    tracks = [_track(0, 150, confidence=0.6), _track(150, 400)]
+    flag_suspect_cuts(tracks, _profile_from_levels(levels))
+    assert "check" not in tracks[0]   # already shows Check; its own reason stays

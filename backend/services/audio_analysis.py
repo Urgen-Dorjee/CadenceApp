@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 
 from core.ffmpeg_utils import get_ffmpeg_path
-from services.audio_profile import BLOCK_S, FRAME_S, AudioProfile
+from services.audio_profile import BLOCK, BLOCK_S, FRAME_S, AudioProfile, block_features
 from services.tracklist import make_track
 
 ANALYSIS_RATE = 8000
@@ -546,6 +546,51 @@ async def snap_to_gap(
     return round(start + offset, 3), found
 
 
+# --- Crossfades: where does the music change? ------------------------------------
+#
+# Two loud songs crossfading are barely quieter in the middle (about 3 dB), so the
+# quietest point near a rough time is often just a soft moment of one song, and an
+# early tracklist leaves the song cut off. What does change at a crossfade is the music:
+# instruments, key and voice. With no real gap near the time, the cut goes where the
+# sound before differs most from the sound after, within CHANGE_REACH_S.
+
+CHANGE_REACH_S = 15.0
+CHANGE_WINDOW_S = 6.0      # sound compared over 6 s either side
+CHANGE_MIN_Z = 3.0         # a change at least this clear (robust z) moves the cut
+
+
+def strongest_change(samples: np.ndarray, center: float, reach: float) -> tuple[float, float]:
+    """(offset in seconds, strength as a robust z) of the clearest change of music within
+    `reach` of `center`. Strength 0 when the window is too short to tell."""
+    n = len(samples) // BLOCK
+    w = int(round(CHANGE_WINDOW_S / BLOCK_S))
+    if n < 2 * w + 3:
+        return center, 0.0
+    features = np.array([block_features(samples[i * BLOCK:(i + 1) * BLOCK]) for i in range(n)])
+    curve = novelty_curve(features, CHANGE_WINDOW_S)
+    times = np.arange(n) * BLOCK_S          # curve[i]: blocks before i against blocks from i
+    near = (np.abs(times - center) <= reach) & (curve != 0)
+    if not near.any():
+        return center, 0.0
+    # A mild pull towards the rough time: of two equally clear changes, the nearer one.
+    score = np.where(near, curve - 0.05 * np.abs(times - center), -np.inf)
+    i = int(np.argmax(score))
+    return float(times[i]), float(curve[i])
+
+
+async def find_change(path: str, t: float, duration: float, also: float | None = None) -> tuple[float, float]:
+    """(time, strength) of the clearest change of music within CHANGE_REACH_S of `t` (and of `also`)."""
+    lo, hi = (t, t) if also is None else (min(t, also), max(t, also))
+    start = max(0.0, lo - CHANGE_REACH_S - CHANGE_WINDOW_S)
+    length = min(duration, hi + CHANGE_REACH_S + CHANGE_WINDOW_S) - start
+    samples = await asyncio.to_thread(_decode_window, path, start, length)
+    if samples.size == 0:
+        return t, 0.0
+    reach = CHANGE_REACH_S + (hi - lo)
+    offset, z = strongest_change(samples, t - start, reach)
+    return round(start + offset, 3), z
+
+
 async def refine_boundaries(tracks: list[dict[str, Any]], path: str, duration: float, window: float) -> None:
     """Snap every shared boundary between consecutive tracks, in place.
 
@@ -567,6 +612,10 @@ async def refine_boundaries(tracks: list[dict[str, Any]], path: str, duration: f
             )
             if found:
                 cut = wide
+            else:
+                change, strength = await find_change(path, guess, duration, also=stamp)
+                if strength >= CHANGE_MIN_Z:
+                    cut = change
         # Never move a cut onto or past the song's other edge: two stamps a few seconds
         # apart would otherwise snap to the same gap and leave a song with no length.
         lo, hi = prev["start"] + MIN_SNAPPED_S, nxt["end"] - MIN_SNAPPED_S
@@ -577,3 +626,80 @@ async def refine_boundaries(tracks: list[dict[str, Any]], path: str, duration: f
         elif nxt.get("origin") != "manual":
             nxt["confidence"] = min(nxt.get("confidence", 1.0), UNSURE_CONFIDENCE)
         prev["end"] = nxt["start"] = cut
+
+
+# --- Cuts the audio says are wrong ------------------------------------------------
+#
+# A cut can land in a real gap and still be the wrong one, and then the song shows
+# "Sure". After cutting, each song is checked for the two ways that sounds:
+#   - it ends while its music is still loud (cut off before its end);
+#   - a clear gap sits a few seconds inside its start or end, with music on the far
+#     side: that gap is the real boundary and the song holds a piece of its neighbour.
+# Such songs, and any over LONG_SONG_S, are marked Check: the reason is in "check", and
+# "check_cut" says which cut it is about ("start", "end", or "" for the whole song).
+
+SUSPECT_EDGE_S = 30.0      # a neighbour's piece is looked for this far inside a song
+SUSPECT_EDGE_MIN_S = 1.5   # gaps closer to the cut than this are the cut's own gap
+ENDS_LOUD_DB = 10.0        # last half second within this much of the song's level: still playing
+# A gap between songs is near silence. Breaths and pauses inside a song dip to about
+# -55 dBFS, so they don't count: the gap must be 40 dB under the song and under -60 dBFS.
+EDGE_GAP_BELOW_DB = 40.0
+EDGE_GAP_CEILING_DB = -60.0
+EDGE_GAP_MIN_S = 0.3
+LONG_SONG_S = 20 * 60.0
+SUSPECT_CONFIDENCE = 0.5
+
+
+def _quiet_runs(db: np.ndarray, quiet: float, lo: int, hi: int) -> list[tuple[int, int]]:
+    """Frame ranges [a, b) inside lo..hi quieter than `quiet` for EDGE_GAP_MIN_S or longer."""
+    found, start = [], None
+    for i in range(max(lo, 0), min(hi, len(db)) + 1):
+        if i < min(hi, len(db)) and db[i] < quiet:
+            start = i if start is None else start
+        elif start is not None:
+            if (i - start) * FRAME_S >= EDGE_GAP_MIN_S:
+                found.append((start, i))
+            start = None
+    return found
+
+
+def suspect_reason(db: np.ndarray, start: float, end: float, last: bool) -> tuple[str, str]:
+    """(why the song from `start` to `end` sounds badly cut, which cut: "start", "end" or "" for
+    the whole song), or ("", ""). `db`: loudness per 50 ms frame."""
+    a, b = int(start / FRAME_S), min(int(end / FRAME_S), len(db))
+    song = db[a:b]
+    if len(song) < int(60 / FRAME_S):
+        return "", ""
+    loud = song[song > -60]
+    if not len(loud):
+        return "", ""
+    level = float(np.median(loud))
+    quiet = min(level - EDGE_GAP_BELOW_DB, EDGE_GAP_CEILING_DB)
+    if end - start > LONG_SONG_S:
+        return f"Over {int(LONG_SONG_S // 60)} minutes: probably more than one song", ""
+    if not last and float(np.mean(song[-11:-1])) > level - ENDS_LOUD_DB:
+        return "Ends while the music is still loud: it may be cut off", "end"
+    reach = int(min(SUSPECT_EDGE_S, (end - start) / 3) / FRAME_S)
+    edge = int(SUSPECT_EDGE_MIN_S / FRAME_S)
+    for g0, _g1 in _quiet_runs(song, quiet, edge, reach):
+        if float(np.mean(song[:g0])) > level - 15:
+            return f"Starts with {g0 * FRAME_S:.0f} s of another song before a gap", "start"
+    for _g0, g1 in reversed(_quiet_runs(song, quiet, len(song) - reach, len(song) - edge)):
+        if float(np.mean(song[g1:])) > level - 15:
+            return f"Ends with {(len(song) - g1) * FRAME_S:.0f} s of another song after a gap", "end"
+    return "", ""
+
+
+def flag_suspect_cuts(tracks: list[dict[str, Any]], profile: AudioProfile) -> None:
+    """Mark Check, with a reason in track["check"], songs that would show Sure but sound badly cut."""
+    if len(tracks) < 2 or not len(profile.rms):
+        return
+    db = 20 * np.log10(np.maximum(profile.rms, 1e-9))
+    for i, t in enumerate(tracks):
+        if t["origin"] in ("playlist", "single", "manual") or t.get("confidence", 1.0) < 0.7:
+            continue
+        reason, cut = suspect_reason(db, t["start"], t["end"], last=i == len(tracks) - 1)
+        if reason:
+            t["confidence"] = SUSPECT_CONFIDENCE
+            t["check"] = reason
+            t["check_cut"] = cut

@@ -76,6 +76,16 @@ export function needsCheck(track: Track): boolean {
   return track.include && track.confidence < 0.7
 }
 
+/** Whether the cut where `tracks[index]` starts should be looked at: this song is in doubt
+ * (unless only its end is), or the song before it is in doubt for its end. */
+export function cutNeedsCheck(tracks: Track[], index: number): boolean {
+  const track = tracks[index]
+  const before = tracks[index - 1]
+  const atStart = track !== undefined && needsCheck(track) && track.check_cut !== 'end'
+  const atEndBefore = before !== undefined && needsCheck(before) && before.check_cut === 'end'
+  return atStart || atEndBefore
+}
+
 function round(t: number) {
   return Math.round(t * 1000) / 1000
 }

@@ -112,7 +112,7 @@ function TrackRow(p: Props) {
       </td>
       <td className="w-16 text-right text-xs text-muted font-mono tnum pr-3">{formatTime(track.end - track.start, false)}</td>
       <td className="w-20">
-        <ConfidenceBadge confidence={track.confidence} origin={track.origin} />
+        <ConfidenceBadge confidence={track.confidence} origin={track.origin} reason={track.check} />
       </td>
       <td className="w-20 pr-3">
         <div className="flex justify-end opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
