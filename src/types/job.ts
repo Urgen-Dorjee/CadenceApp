@@ -23,6 +23,10 @@ export interface Track {
   origin: TrackOrigin
   confidence: number
   include: boolean
+  /** Why Cadence asks to check this song, e.g. "Ends while the music is still loud". */
+  check?: string
+  /** Which cut `check` is about: the song's start, its end, or '' for the whole song. */
+  check_cut?: 'start' | 'end' | ''
   /** Set when the name came from a lookup, e.g. AcoustID. */
   match?: { source: 'acoustid' | 'claude' | 'musicbrainz'; score?: number; album?: string } | null
 }

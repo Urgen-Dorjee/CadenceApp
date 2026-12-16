@@ -8,7 +8,7 @@ import { usePrefsStore } from '../stores/prefsStore'
 import { useAppStore } from '../stores/appStore'
 import { useAudioPlayer } from '../hooks/useAudioPlayer'
 import { formatDuration } from '../lib/time'
-import { canMergeWithNext, mergeWithNext, moveEnd, moveStart, needsCheck, needsName, splitAt, updateTrack } from '../lib/tracks'
+import { canMergeWithNext, cutNeedsCheck, mergeWithNext, moveEnd, moveStart, needsCheck, needsName, splitAt, updateTrack } from '../lib/tracks'
 import { folderOf, previewPath } from '../lib/paths'
 import { cutForPlayingSong } from '../lib/closeup'
 import { modKey } from '../lib/platform'
@@ -230,7 +230,7 @@ export default function ReviewPage() {
     if (player.playing) player.playRange(track.source_id, Math.max(0, track.start - 3))
     else setSelectedId(track.id)
   }
-  const nextToCheck = cutIndexes.findIndex((i, pos) => pos > closeUpCut && needsCheck(tracks[i]))
+  const nextToCheck = cutIndexes.findIndex((i, pos) => pos > closeUpCut && cutNeedsCheck(tracks, i))
 
   const splitHere = () => {
     if (!player.sourceId) return
@@ -761,7 +761,7 @@ export default function ReviewPage() {
             <p className="text-xs text-muted">
               Select a song, or click a cut marker, to fine-tune where it starts.
               {flagged > 0 && (
-                <button className="ml-2 text-warn hover:underline" onClick={() => goToCut(cutIndexes.findIndex((i) => needsCheck(tracks[i])))}>
+                <button className="ml-2 text-warn hover:underline" onClick={() => goToCut(cutIndexes.findIndex((i) => cutNeedsCheck(tracks, i)))}>
                   Check the first flagged cut
                 </button>
               )}

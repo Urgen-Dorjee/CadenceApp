@@ -96,6 +96,9 @@ class TrackIn(BaseModel):
     origin: str = "manual"
     confidence: float = 1.0
     include: bool = True
+    # Why Cadence asks to check this cut, e.g. "Ends while the music is still loud"
+    check: str = Field(default="", max_length=200)
+    check_cut: Literal["start", "end", ""] = ""
     # Set when a name came from a lookup, e.g. {"source": "acoustid", "score": 0.93}
     match: dict | None = None
 

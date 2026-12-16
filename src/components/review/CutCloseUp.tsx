@@ -160,9 +160,15 @@ export default function CutCloseUp(p: Props) {
   }
 
   const pct = (t: number) => (view ? `${((t - view.start) / (view.end - view.start)) * 100}%` : '50%')
-  const lowConfidence = track.confidence < 0.7 && track.origin !== 'manual'
-  const checkReason =
-    track.origin === 'silence'
+  // A reason Cadence gave for this very cut: the start of this song or the end of the one before.
+  const flagged =
+    (track.origin !== 'manual' && track.check_cut === 'start' && track.check) ||
+    (previous && previous.origin !== 'manual' && previous.check_cut === 'end' && previous.check) ||
+    ''
+  const lowConfidence = (track.confidence < 0.7 && track.origin !== 'manual') || flagged !== ''
+  const checkReason = flagged
+    ? flagged
+    : track.origin === 'silence'
       ? 'Found from the audio. Check it'
       : Math.min(track.end - track.start, previous ? previous.end - previous.start : Infinity) < 45
         ? 'Very short for a song. Check it'

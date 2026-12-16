@@ -108,7 +108,7 @@ def main() -> None:
     print(f"\nSUMMARY  whole: {len(names) - len(chopped)}/{len(names)} | boundaries found: {totals['right']}/{totals['boundaries']}"
           f" | cuts inside songs: {totals['inside']} ({totals['unflagged']} not flagged)")
     print(f"         snapping: {snap['right']}/{snap['boundaries']} right | {snap['audible']} audibly off"
-          f" ({snap['unflagged']} not flagged)")
+          f" ({snap['unflagged']} not flagged) | right but flagged: {snap['alarms']}")
 
 
 # How far a cut may be from the true boundary and still be right, per kind of join:
@@ -136,7 +136,7 @@ def test_snapping(songs: dict[str, np.ndarray], boxes: list[list[str]]) -> dict[
     from services.tracklist import make_track
 
     rng = np.random.default_rng(11)
-    totals = {"right": 0, "boundaries": 0, "audible": 0, "unflagged": 0}
+    totals = {"right": 0, "boundaries": 0, "audible": 0, "unflagged": 0, "alarms": 0}
     print(f"\nTEST 3  snapping tracklist times (right: in the gap / crossfade; audibly off: over {AUDIBLE_S:.0f} s)")
     with tempfile.TemporaryDirectory() as tmp:
         for n, box in enumerate(boxes, 1):
@@ -153,16 +153,21 @@ def test_snapping(songs: dict[str, np.ndarray], boxes: list[list[str]]) -> dict[
                 tracks = [make_track(title=str(i), start=a, end=b, origin="description", source_id="x")
                           for i, (a, b) in enumerate(zip(edges, edges[1:]))]
                 asyncio.run(audio_analysis.refine_boundaries(tracks, path, duration, 5.0))
+                audio_analysis.flag_suspect_cuts(tracks, profile_from_samples(audio))
                 off = [abs(t["start"] - b) for t, b in zip(tracks[1:], truth)]
+                # A boundary is flagged when the song either side of it shows Check.
+                flagged = [min(a["confidence"], b["confidence"]) < 0.7 for a, b in zip(tracks, tracks[1:])]
                 right = sum(1 for o in off if o <= SNAP_RIGHT_S[how])
-                audible = [(o, t) for o, t in zip(off, tracks[1:]) if o > AUDIBLE_S]
-                unflagged = sum(1 for _, t in audible if t["confidence"] >= 0.7)
+                audible = [(o, f) for o, f in zip(off, flagged) if o > AUDIBLE_S]
+                unflagged = sum(1 for _, f in audible if not f)
+                alarms = sum(1 for o, f in zip(off, flagged) if f and o <= SNAP_RIGHT_S[how])
+                totals["alarms"] += alarms
                 totals["right"] += right
                 totals["boundaries"] += len(truth)
                 totals["audible"] += len(audible)
                 totals["unflagged"] += unflagged
                 worst = max(off)
-                print(f"   {how:14} {right:2}/{len(truth)} right, {len(audible):2} audibly off ({unflagged} not flagged), worst {worst:4.1f} s")
+                print(f"   {how:14} {right:2}/{len(truth)} right, {len(audible):2} audibly off ({unflagged} not flagged), {alarms:2} right but flagged, worst {worst:4.1f} s")
     return totals
 
 

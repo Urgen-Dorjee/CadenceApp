@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Track } from '../types/job'
-import { canMergeWithNext, mergeWithNext, moveEnd, moveStart, needsCheck, needsName, splitAt } from './tracks'
+import { canMergeWithNext, cutNeedsCheck, mergeWithNext, moveEnd, moveStart, needsCheck, needsName, splitAt } from './tracks'
 
 function track(id: string, start: number, end: number, extra: Partial<Track> = {}): Track {
   return { id, title: id, artist: '', start, end, source_id: 's', origin: 'chapters', confidence: 0.95, include: true, ...extra }
@@ -83,5 +83,25 @@ describe('needsName', () => {
     expect(needsName(track('a', 0, 1, { title: '  ' }))).toBe(true)
     expect(needsName(track('a', 0, 1, { title: 'Track Of My Heart' }))).toBe(false)
     expect(needsName(track('a', 0, 1, { title: 'Tum Hi Ho' }))).toBe(false)
+  })
+})
+
+describe('cutNeedsCheck', () => {
+  it('points at the cut a reason is about', () => {
+    const songs = [
+      track('a', 0, 100),
+      track('b', 100, 200, { confidence: 0.5, check: 'Ends while the music is still loud', check_cut: 'end' }),
+      track('c', 200, 300),
+    ]
+    expect(cutNeedsCheck(songs, 1)).toBe(false) // b's start is fine
+    expect(cutNeedsCheck(songs, 2)).toBe(true) // b's end is the cut where c starts
+  })
+  it('a song in doubt with no reason is checked at its start, as before', () => {
+    const songs = [track('a', 0, 100), track('b', 100, 200, { confidence: 0.6 })]
+    expect(cutNeedsCheck(songs, 1)).toBe(true)
+  })
+  it('a song left out is not checked', () => {
+    const songs = [track('a', 0, 100), track('b', 100, 200, { confidence: 0.5, include: false })]
+    expect(cutNeedsCheck(songs, 1)).toBe(false)
   })
 })
